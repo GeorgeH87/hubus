@@ -18,7 +18,7 @@ A slave with pending data ([§4.8](04-frames.md#48-event-buffer)) tells the mast
 1. The event buffer is written while no data was pending (the pending flag changes from 0 to 1). Overwriting data that is already pending does not signal again.
 2. At the first falling `CLK` edge after a STOP or RESET, if data is still pending. This is how a slave that was skipped in a burst, or whose buffer was written during a transaction, announces itself again.
 
-A slave with a blind class keeps quiet in both situations between a command addressed to it and the next START or RESET ([§7.8](07-slave.md#78-blind-sections)).
+A slave with a blind time keeps quiet in both situations between a command addressed to it and the next START or RESET ([§7.8](07-slave.md#78-blind-sections)).
 
 A slave signals at most once per STOP: not again on the clock pulses of a handshake, and never on a falling edge that follows a START. Without this rule, pending slaves in different phases would keep each other's signals alive and the master could never see `DATA` released. Inside a burst `CLK` stays high between the transactions, so nobody signals there at all ([§2.4](02-line-conditions.md#24-back-to-back-transactions)).
 
@@ -78,11 +78,11 @@ Duplicate MCIDs are a configuration fault. Only the master detects them; slaves 
 
 **Commissioning scan.** The master enumerates the slaves with group `REQUEST_INFO`, using the burst algorithm ([§6.2](#62-burst)) with `REQUEST_INFO` instead of `REQUEST_DATA`. Every matching slave contends, so the winner's `SLAVE_INFO` arrives in the same transaction: about one transaction per slave, and empty MCID groups are never visited.
 
-- A valid `SLAVE_INFO`: the slave is present; its protocol version, capabilities, and speed class are known ([§4.7](04-frames.md#47-slave-info-slave_info)).
+- A valid `SLAVE_INFO`: the slave is present; its protocol version, speed class, and hardware identifier are known ([§4.7](04-frames.md#47-slave-info-slave_info)).
 - No contender: no slave in that group.
 - Repeated CRC failures for a winner: suspected duplicate MCID or a line problem. The master repeats the request for that MCID with exact addressing within its retry budget.
 
-Two slaves with the same MCID win an arbitration together and both send their frame; the overlapping frames fail the CRC if their contents differ. With a device-unique value in `SLAVE_INFO` ([§4.7](04-frames.md#47-slave-info-slave_info)) the scan therefore detects duplicates reliably.
+Two slaves with the same MCID win an arbitration together and both send their frame; the overlapping frames fail the CRC if their contents differ. `SLAVE_INFO` differs as far as the hardware identifier differs ([§4.7](04-frames.md#47-slave-info-slave_info)): with a serial number the scan detects duplicates reliably, without one only between slaves of different HWIDs. Two identical slaves without a serial number (short form, or full form without serial) with the same MCID send identical frames and stay unnoticed; this rare configuration fault is accepted.
 
 A single MCID can be checked at any time with an exactly addressed `REQUEST_INFO`. There is no procedure that asks all 63 MCIDs one by one.
 
@@ -162,32 +162,33 @@ sequenceDiagram
 
 ## 6.8 Firmware Update
 
-A slave MAY be able to receive a new application over the bus. This is an optional part ([§7.4](07-slave.md#74-optional-parts)): it needs a second firmware on the device, the **updater**, which takes the new application page by page and writes it into flash. Devices without enough flash leave it out; a slave announces in `SLAVE_INFO` byte 1 which side it is ([§4.7](04-frames.md#47-slave-info-slave_info)):
+A slave MAY be able to receive a new application over the bus. This is an optional part ([§7.4](07-slave.md#74-optional-parts)): it needs a second firmware on the device, the **updater**, which takes the new application page by page and writes it into flash. Devices without enough flash leave it out. The master tells the two sides apart by the hardware identifier ([§4.7](04-frames.md#47-slave-info-slave_info)):
 
-| Capability bit | Meaning |
+| Side | Recognised by |
 |---|---|
-| 3, update | The running application switches to its updater on `UPDATE_ENTER`. |
-| 4, updater | The updater is running and takes the update commands. |
+| **Application** with update support | its module ([§6.10](#610-master-modules)): switching to the updater on `UPDATE_ENTER` is a fixed property of the image, not announced on the bus |
+| **Updater** | HWID type `0xFF`, followed by the updater information ([below](#updater-information)) |
 
-A slave never sets both. The updater is a slave like any other: same MCID, same protocol, no event buffer, a state, and its own `SLAVE_INFO`.
+The updater is a slave like any other: same MCID, same protocol, no event buffer, a state, and its own `SLAVE_INFO`.
 
 ### Commands
 
 | Opcode | Name | Arguments | Taken by | Effect |
 |---|---|---|---|---|
-| `0x01` | `UPDATE_ENTER` | `0x55 0x50` | application (bit 3) | Switch to the updater at once. Only with exact addressing (`TARGET_LEN = 6`) and exactly these two key bytes; otherwise ignored. |
+| `0x01` | `UPDATE_ENTER` | `0x55 0x50` | application with update support | Switch to the updater at once. Only with exact addressing (`TARGET_LEN = 6`) and exactly these two key bytes; otherwise ignored. |
 | `0x02` | `UPDATE_LOAD` | `offset data…` | updater | Copy `data` into the page buffer at `offset`. A load that does not fit into the page is ignored. |
 | `0x03` | `UPDATE_WRITE` | `addr_hi addr_lo crc_hi crc_lo` | updater | Write the page buffer to the flash page at byte address `addr`, after the STOP of the transaction. |
 | `0x04` | `UPDATE_LEAVE` | – | updater | Reset after the STOP of the transaction; the updater then starts the application if it is valid. |
+| `0x05` | `UPDATE_SET_MCID` | `mcid ~mcid` | updater with flag bit 1 | Answer to `mcid` from the next transaction on, and keep it ([MCID](#mcid)). Optional. Only with exact addressing, exactly these two bytes, the second the complement of the first, and `mcid` in `1..63`; otherwise ignored. |
 
-- Every other slave ignores these opcodes as unknown reserved opcodes ([§4.4](04-frames.md#44-command-opcodes)), so a misdirected command does no harm. An application without bit 3 ignores `UPDATE_ENTER`; the updater ignores `0x10..0xFF`.
-- The exact addressing and the key keep a broadcast or a stray frame from switching slaves into their updaters.
+- Every other slave ignores these opcodes as unknown reserved opcodes ([§4.4](04-frames.md#44-command-opcodes)), so a misdirected command does no harm. An application without update support ignores `UPDATE_ENTER`; the updater ignores `0x10..0xFF`, and one without flag bit 1 ignores `UPDATE_SET_MCID`.
+- The exact addressing and the key keep a broadcast or a stray frame from switching slaves into their updaters. For `UPDATE_SET_MCID` the exact addressing keeps a group from getting one MCID for several slaves.
 - `UPDATE_WRITE` checks before writing: `addr` is the start of a page inside the application area, the CRC-16 ([below](#integrity)) of the whole page buffer equals `crc`, and with the reset vector rule the page at address 0 starts with the required jump. Otherwise nothing is written.
-- A flash write halts the CPU on classic tinyAVR devices. The updater writes only after the STOP, and the master keeps the bus quiet for the write time the updater announces: no clock, no transaction.
+- A flash write halts the CPU on tinyAVR devices, classic and 0/1/2-series. The updater writes only after the STOP, and the master keeps the bus quiet for the write time the updater announces: no clock, no transaction.
 
 ### Updater Information
 
-The application bytes of the updater's `SLAVE_INFO`, multi-byte values big-endian:
+The updater's `SLAVE_INFO` is byte 0 (protocol version and speed class, [§4.7](04-frames.md#47-slave-info-slave_info)), the HWID type `0xFF`, and then these 14 bytes (`LEN = 16`), multi-byte values big-endian. Byte numbers count from the first byte after `0xFF`:
 
 | Byte | Content |
 |---|---|
@@ -196,9 +197,10 @@ The application bytes of the updater's `SLAVE_INFO`, multi-byte values big-endia
 | 4–5 | First byte of the application area |
 | 6–7 | Size of the application area in bytes, including the info page |
 | 8 | Write time in milliseconds: how long the master waits after `UPDATE_WRITE` |
-| 9 | Flags: bit 0 = reset vector rule (below) |
+| 9 | Flags: bit 0 = reset vector rule (below), bit 1 = takes `UPDATE_SET_MCID` ([MCID](#mcid)); the other bits are `0` |
 | 10–11 | Byte address of the updater |
 | 12 | Updater version |
+| 13 | Maximum command payload the updater accepts, in bytes (`3..31`; including the opcode), which limits `UPDATE_LOAD` |
 
 The state of the updater (`REQUEST_STATE`) has four bytes: the result of the last `UPDATE_WRITE` (`0` none yet, `1` written, `2` CRC mismatch, `3` address outside the application area or not page-aligned, `4` reset vector rule violated), its address (2 bytes), and a counter that increments with every executed `UPDATE_WRITE`. The counter tells the master whether its write was executed at all.
 
@@ -217,6 +219,8 @@ At every reset the updater checks the info page: the magic bytes, a length that 
 
 **Reset vector rule** (flag bit 0). On classic tinyAVR the interrupt vector table at address 0 belongs to the application, and the device always starts at address 0. The first word of the application area is therefore a relative jump (`RJMP`) to the updater, and the application's own reset target goes into the info page. The master replaces the first word of the image and computes the entry; the updater refuses a first page without this jump.
 
+**Boot section** (flag bit 0 clear). A device that starts in a protected boot section, such as the tinyAVR 0/1/2-series, carries the updater there, at the start of flash. The application area follows it and begins with the application's own vector table; the entry in the info page is the start of the area. The image is used as it is, and the master checks only its size against the area. An image is linked for the address of its area, so an image for another layout must not be loaded; the master can only check that where the image carries its address, as a HEX file does.
+
 ### Procedure
 
 ```mermaid
@@ -224,10 +228,10 @@ sequenceDiagram
     participant M as Master
     participant S as Slave
     M->>S: REQUEST_INFO
-    S-->>M: application, capability bit 3
+    S-->>M: application HWID (module: update support)
     M->>S: UPDATE_ENTER 0x55 0x50 (exact)
     Note over S: jumps to its updater
-    M->>S: REQUEST_INFO (repeated until bit 4)
+    M->>S: REQUEST_INFO (repeated until type 0xFF)
     S-->>M: updater: signature, page size, area, write time
     M->>S: LOAD … WRITE info page with FF (invalidate)
     loop every page of the image, the first page last
@@ -239,10 +243,10 @@ sequenceDiagram
     M->>S: LOAD … WRITE info page
     M->>S: UPDATE_LEAVE
     Note over S: reset, checks the application, starts it
-    M->>S: REQUEST_INFO (repeated until bit 4 is gone)
+    M->>S: REQUEST_INFO (repeated until the application's HWID)
 ```
 
-1. The master reads `SLAVE_INFO`. With bit 3 it sends `UPDATE_ENTER` and asks again until the updater answers (bit 4); if the application still answers, the command was lost and the master repeats it. With bit 4 the updater already runs.
+1. The master reads `SLAVE_INFO`. If the application's module states update support, it sends `UPDATE_ENTER` and asks again until the updater answers (type `0xFF`); if the application still answers, the command was lost and the master repeats it. With type `0xFF` the updater already runs.
 2. It checks the image against the updater information: signature, size (at most the application area without the info page), and with the reset vector rule a first word that is an `RJMP`.
 3. It writes the info page with `FF` first: from now on the old application is invalid, and an interruption leaves the slave in its updater.
 4. It writes every page of the image, the first page last, and after each write reads the state: the result must be `1`, the address that of the page, and the counter one higher than before. Otherwise it loads and writes the page again, within its retry budget.
@@ -256,15 +260,78 @@ Pages and the application are protected by CRC-16/CCITT-FALSE (polynomial `0x102
 
 ### MCID
 
-The updater answers to the MCID of the application. The application hands it over when it switches; the updater keeps it for the next time it starts without a valid application. How it keeps it is up to the implementation; the HUBUS updater uses the last byte of the EEPROM ([slave library](../slave-library.md#firmware-update)).
+Where a slave gets its MCID from is the choice of its firmware: a value written per device when it is programmed, pins, or a constant. The specification prescribes none; the HUBUS slave library recommends the first, one byte in the EEPROM ([slave library](../slave-library.md#assigning-the-mcid)).
+
+The updater answers to the MCID of the application. The application hands it over when it switches; the updater keeps it for the next time it starts without a valid application. How it keeps it is up to the implementation; the HUBUS updater uses the last byte of the EEPROM, the same byte the slave library reads. A firmware update writes the flash only, so the MCID survives it.
+
+**Changing the MCID** (optional, flag bit 1). In its updater a slave MAY take a new MCID over the bus:
+
+- `UPDATE_SET_MCID` takes effect at once: the updater answers only to the new MCID from the next transaction on. It answers nothing and leaves its state unchanged; the master sees the result by asking the new MCID.
+- The updater keeps the new MCID where it keeps the one it got from the application, and uses it at its next start without a valid application. The master keeps the bus quiet for the write time after the command, as after `UPDATE_WRITE`.
+- Whether the change lasts is up to the application: one that takes its MCID from the place where the updater keeps it starts with the new one after `UPDATE_LEAVE`. One that takes it from elsewhere starts with its own and hands that over again at the next `UPDATE_ENTER`. The master therefore cannot assume a lasting effect; it checks under which MCID the application answers.
+
+```mermaid
+sequenceDiagram
+    participant M as Master
+    participant S as Slave
+    M->>S: REQUEST_INFO to the new MCID
+    Note over M: no answer: the MCID is free
+    M->>S: UPDATE_ENTER 0x55 0x50 (old MCID)
+    M->>S: REQUEST_INFO (old, until type 0xFF, flag bit 1)
+    M->>S: UPDATE_SET_MCID new ~new (old MCID)
+    Note over M,S: master waits the write time
+    M->>S: REQUEST_INFO (new, until the updater answers)
+    M->>S: UPDATE_LEAVE (new MCID)
+    M->>S: REQUEST_INFO (new, until the application answers)
+```
+
+1. The master refuses a new MCID that already answers ([§6.4](#64-commissioning-scan-and-duplicate-mcids)).
+2. It switches the slave to its updater as for an update and checks flag bit 1. Without it, it sends `UPDATE_LEAVE` and reports that the updater cannot change the MCID.
+3. It sends `UPDATE_SET_MCID` to the old MCID and asks the new one. While the updater still answers to the old MCID, the command was lost, and the master repeats it within its retry budget.
+4. A slave that ran an application gets `UPDATE_LEAVE` under the new MCID; one that waited in its updater stays there. If the application answers under the old MCID, it takes its MCID from elsewhere: the master undoes the change with `UPDATE_ENTER` and `UPDATE_LEAVE` to the old MCID, which hands the old MCID back to the updater, and reports it.
+
+An interruption leaves a consistent slave: before `UPDATE_SET_MCID` it keeps the old MCID, after it the new one, both for its updater and for an application that takes the stored MCID.
 
 ## 6.9 Blind Time After a Command
 
-A slave with a blind class other than `0` may ignore the bus for a bounded time after every command addressed to it ([§7.8](07-slave.md#78-blind-sections)). The master knows the class from `SLAVE_INFO` and plans around it:
+A slave with a blind time may ignore the bus for a bounded time after every command addressed to it ([§7.8](07-slave.md#78-blind-sections)). The master knows the time from the slave's module ([§6.10](#610-master-modules)) and plans around it:
 
 - **Start.** The blind time of every slave the command reached, with exact or group addressing, begins at the STOP of the command transaction.
+- **Per opcode.** If a module states blind times per opcode ([§7.8](07-slave.md#78-blind-sections)), the master takes the value for the opcode it sent, separately for every slave, since a group command can reach slaves of different modules. For an opcode that does not make the slave blind the time is zero, and the master goes on directly with the end below.
 - **During the blind time** the master sends nothing that this slave would have to receive or answer: no command or request to it, no group command or group request whose prefix includes it, and no commissioning scan, in which it would look absent. A readback of the command waits until the blind time has passed.
 - **Other traffic goes on.** Transactions to other slaves, bursts, and idle event handshakes run as usual. The blind slave does not contend in a burst; data that is pending in it stays buffered.
 - **End.** After the blind time the master generates a RESET, or its next transaction follows directly. Either brings the slave out of `IGNORE`, and a slave that became pending meanwhile, or that kept quiet after the command, announces itself again. Then the deferred readback follows.
 
-A slave that stays blind longer than it announced behaves like a slave that missed a frame: no response, a retry, and eventually the usual offline handling ([§8.11](08-faults.md#811-blind-section-longer-than-announced)).
+A slave that stays blind longer than its module states behaves like a slave that missed a frame: no response, a retry, and eventually the usual offline handling ([§8.11](08-faults.md#811-blind-section-longer-than-stated)).
+
+## 6.10 Master Modules
+
+Every slave firmware image is delivered together with a **master module**: the master-side code and data for that image. The module is selected by the hardware identifier (HWID) in `SLAVE_INFO` ([§4.7](04-frames.md#47-slave-info-slave_info)).
+
+**Selection.** A module declares one or more match rules. A rule is a byte pattern and a mask of the same length.
+
+- A HWID matches a rule if it is at least as long as the pattern and agrees with it in every bit set in the mask. Bytes after the pattern are ignored.
+- A **prefix rule** ("starts with") has a mask of all ones: `81 02` matches every HWID that starts with type `0x81`, variant 2, whatever version, revision, and serial number follow.
+- A **mask rule** leaves out fields in the middle: pattern `81 02 00 01`, mask `FF FF 00 FF` matches every version of variant 2 on hardware revision 1.
+- A short-form HWID is matched by its type byte alone, for example `05`; the same holds for the updater, `FF`.
+- Every rule covers the whole type byte, and a pattern has no bits set outside its mask. A module that breaks this is refused.
+- If several rules match, the one with the most mask bits set wins, so a module for a single version overrides one for the whole variant. If two rules of different modules match with the same number of bits, the slave is not taken into operation and the conflict is reported.
+- Rules never cover the serial number: a module is for a kind of device, not for one device.
+
+| Rule (pattern / mask) | Matches |
+|---|---|
+| `05` / `FF` | the short-form type `0x05` |
+| `81` / `FF` | every device of type `0x81` |
+| `81 02` / `FF FF` | variant 2 of type `0x81`, every version and revision |
+| `81 02 07` / `FF FF FF` | version 7 of that variant, every revision |
+| `81 02 00 01` / `FF FF 00 FF` | every version of that variant on hardware revision 1 |
+
+**Contents and special cases.**
+
+- **Fixed properties.** A module states what the master needs to know about its slave: the accepted command size, the commands and the meaning of their bytes, the layout of state and events, whether the slave has a state, an event buffer, or `STATUS_CAPTURE`, its blind time, optionally per opcode ([§6.9](#69-blind-time-after-a-command)), whether it supports firmware update ([§6.8](#68-firmware-update)), and any timing the application needs. None of this is transmitted on the bus.
+- **What a user sees.** The module decides what a master offers of its slave: which topics it takes and what it publishes, usually entities of a home automation system with their kind, unit, the position and format of their value in a frame, and the commands that switch them. The protocol defines none of this.
+- **Device functions.** Everything that is specific to the device, such as compiling LED strip animations into bytecode, lives in the module and not in the master core.
+- **Unknown HWID.** A slave whose HWID matches no rule, or whose HWID is invalid, is not taken into operation: the master reports it in the commissioning scan and sends it no commands. Only the speed class is used, so that it does not slow the bus beyond what its firmware needs.
+- **Type `0xFF`** is the updater. The updater is one generic module for all devices; the device-specific values come from the updater information ([§6.8](#68-firmware-update)).
+- **Loading.** A master that takes modules as plugins checks each one before its first use and refuses one whose name is already taken or whose rules conflict with those of a module it has: two rules with the same number of mask bits that can match the same HWID leave no winner. It reports the refusal when it loads the module, not when the first affected slave shows up. A plugin runs with the rights of the master, so the master loads only files that root or its own user owns and that nobody else can write.
+- **Changes.** Slave and module change together. A change that the master does not need to know about keeps its module, as long as the module's rule covers the new version or revision. A change that affects what the master relies on comes with a module whose rule is more specific, or with a new variant or type. A short-form HWID has no variant or version, so there such a change needs a new type. The [table of types](../hwid-types.md) is maintained centrally.

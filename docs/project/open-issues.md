@@ -17,8 +17,8 @@ What is still open. The specification is complete except for values that can onl
 
 ## Speed Classes on the Master
 
-- **Status:** open. Slaves announce their speed class in `SLAVE_INFO` ([§1.5](../spec/01-physical-layer.md#15-speed-classes)); the master library and hubusd do not evaluate it yet and keep using their configured minimums. hubusd only publishes it.
-- **Direction:** first derive the bus-wide minimums from the slowest known slave and warn when one slave slows down the whole bus; later, if measurements show a gain, clock the rest of a frame faster once the slower slaves have rejected its prefix. The microsecond values of the classes are checked against the measured response times ([H3](#h3-concrete-timing-values)).
+- **Status:** the bus-wide part is implemented. Slaves announce their speed class in `SLAVE_INFO` ([§1.5](../spec/01-physical-layer.md#15-speed-classes)); the master library raises `T_CLK_LOW`, `T_CLK_HIGH`, `T_COND`, and `T_TURNAROUND` to the response time of the slowest known class plus a margin, never below the configured minimums, and hubusd warns when one slave slows down the whole bus ([master library](../master-library.md#speed-classes), [hubusd](../daemon.md#speed-classes)). Tested on the bus simulation; not run on hardware.
+- **Open:** if measurements show a gain, clock the rest of a frame faster once the slower slaves have rejected its prefix. The microsecond values of the classes and the margin (10 µs by default) are checked against the measured response times ([H3](#h3-concrete-timing-values)).
 
 ## Stack Use on 128 B RAM Devices
 
@@ -29,8 +29,15 @@ What is still open. The specification is complete except for values that can onl
 
 ## Firmware Update
 
-- **Status:** implemented for classic tinyAVR, tested in the bus simulation ([§6.8](../spec/06-operation.md#68-firmware-update)); not yet run on an ATtiny85.
-- **Open:** a hardware test (self-programming with `SELFPRGEN`, the hand-over from the application, the write time); an updater for the tinyAVR 0/1/2-series, whose protected boot section at the start of flash changes the layout (application area after `BOOTEND`, no reset vector rule); updates from hubusd, which today only shows the capability bits, so that the service does not have to be stopped.
+- **Status:** implemented for classic tinyAVR, tested in the bus simulation ([§6.8](../spec/06-operation.md#68-firmware-update)) and on a simulated ATtiny85 (`simavr`, [AVR tests](../development.md#avr-tests)); not yet run on hardware.
+- **tinyAVR 0/1/2-series:** implemented (`updater/hubus_updater_modern.c`): the updater in the boot section at 0, the application area behind it, no reset vector rule, with `UPDATE_SET_MCID`. Built and size-checked for every device of 8 KB and more; the protocol logic tested on the simulated bus with this layout. `simavr` has no cores for these devices, so the platform part has not run anywhere yet ([slave library](../slave-library.md#tinyavr-012-series)).
+- **Open:** hardware tests on both families: self-programming (`SELFPRGEN` on the ATtiny85, `NVMCTRL` from the boot section on the 0/1/2-series), the hand-over from the application, the write time, the change of the MCID and its interruption; on the 0/1/2-series also the start code without a C runtime and the clock of the updater (10 MHz from the 20 MHz oscillator, at 3.3 V within the limit of 2.7 V, while brown-out detection is at 2.6 V).
+
+## MCID Assignment
+
+- **Status:** resolved in software, not run on hardware ([slave library](../slave-library.md#assigning-the-mcid)). The source of the MCID is the choice of the firmware; recommended is the last EEPROM byte, written together with the image (`tools/flash-avr.sh`). Slaves with an updater that takes `UPDATE_SET_MCID` can get another MCID over the bus ([§6.8](../spec/06-operation.md#mcid)).
+- **Accepted:** without a value per device, identical devices share the default MCID of their firmware; the commissioning scan reports them as duplicates, and one of them has to be given its MCID by hand. There is no automatic enumeration: two devices under the same MCID cannot be told apart and addressed one by one without a unique serial number. A firmware without update support can only get its MCID from the programmer.
+- **Open:** the flash script with a real programmer, `EESAVE`, and avrdude older than 7.0, which may write the bytes in front of the MCID as well.
 
 ## D3: Fairness Strategy
 
@@ -47,6 +54,6 @@ What is still open. The specification is complete except for values that can onl
 
 ## Deferred Topics
 
-- Dynamic MCID assignment at runtime.
+- Automatic MCID assignment at runtime (enumeration of devices that share an MCID, which needs a unique serial number).
 - Security or authentication of bus payloads.
 - Physical layer optimization for long distances.

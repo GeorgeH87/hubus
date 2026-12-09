@@ -1,6 +1,12 @@
-# hubusd configuration. Copy to /etc/hubus/hubusd.yaml and adjust.
+# hubusd main configuration: what is fixed while hubusd runs. Copy to /etc/hubus/hubusd.yaml and adjust.
 # Validate with: hubusd --check -c hubusd.yaml
-# Reload the slave list and the profiles with: kill -HUP $(pidof hubusd)
+#
+# The slaves, the bus section, and the MQTT options that can change at runtime are in the runtime file
+# (hubusd.runtime.example.yaml), which hubusd writes itself after every change over MQTT
+# (hubus/master/config/set, hubus/slave/<n>/config/set; docs/daemon.md, "Configuration").
+# For a first start without a runtime file, this file may hold them as start values.
+
+runtime_file: /var/lib/hubus/runtime.yaml  # what changes over MQTT; "" = changes are lost at a restart
 
 gpio:
   chip: pinctrl-rp1      # chip label: pinctrl-rp1 (Pi 5), pinctrl-bcm2711 (Pi 4); empty = auto-detect
@@ -18,6 +24,7 @@ timing:
   sample_us: 25          # DATA sample point after the rising edge, at most clk_high_us
   cond_us: 50            # CLK high time around START/STOP
   turnaround_us: 200     # CLK low time after the turnaround slot
+  class_margin_us: 10    # added to the response time of a slave's speed class when it is slower than the above
   line_fault_ticks: 300  # ticks of DATA stuck low before a line fault (at least 280)
   retry_budget: 2        # retries of a failed REQUEST_DATA within a burst
   follow_fragments: true # request the next fragment right after MORE = 1
@@ -35,50 +42,11 @@ mqtt:
   # cafile: /etc/ssl/certs/ca.pem
   base_topic: hubus
   discovery_prefix: homeassistant
-  discovery: true                    # Home Assistant MQTT discovery
-  discovery_cleanup: false           # at start, remove discovery entries of unconfigured MCIDs
   client_id: hubusd
-  stats_interval_s: 60               # 0 = only on request
 
-bus:
-  readback: slave         # state reported after a command: slave (default: ask the slave with REQUEST_STATE,
-                          # or STATUS_CAPTURE without a state), cache (the state the command establishes,
-                          # slave is not contacted), none
-  ping_interval_s: 30     # availability check per slave, 0 = off
-  ping_failures: 3        # missed checks before a slave is offline
-  scan_interval_s: 300    # look for unconfigured slaves, 0 = only at start
-  startup_retry_s: 10     # retry after a line fault
+# modules:
+#   dir: /usr/local/lib/hubus/modules   # plugins (*.so) for further slaves; read at the start and on SIGHUP.
+#                                       # Only root or the user of the service may own the directory and the files,
+#                                       # and nobody else may write them: a plugin runs with the rights of the service.
+#   call_timeout_ms: 1000               # a module function that runs longer stops its module until hubusd restarts
 
-slaves:
-  - mcid: 3
-    name: Garden relay
-    profile: relay        # optional: recognised from SLAVE_INFO if the firmware reports its device type
-  - mcid: 5
-    name: Door button
-  - mcid: 7
-    name: Cellar temperature
-    readback: cache       # per-slave override of bus.readback (slave | cache | none)
-  - mcid: 4
-    name: Pump relay      # examples/slave-relay-simple: no state to read back, so its state comes from the cache
-  - mcid: 8
-    name: Attic temperature
-    poll_interval_s: 60   # examples/slave-sensor-passive never announces changes: read its state every minute, 0 = off
-
-# Profiles for custom firmware. Built in: relay (type 0x01), switch (0x02), temperature (0x03).
-# profiles:
-#   dimmer:
-#     component: switch               # switch | binary_sensor | sensor
-#     device_type: 0x20               # first application byte of SLAVE_INFO (automatic recognition)
-#     on:  {opcode: 0x30, args: [255]}
-#     off: {opcode: 0x30, args: [0]}
-#   pressure:
-#     component: sensor
-#     byte_offset: 0
-#     byte_length: 2                  # 1 or 2
-#     byte_order: big                 # big | little
-#     signed: false
-#     scale: 0.1                      # value = raw * scale + offset
-#     offset: 900
-#     decimals: 1
-#     unit: hPa
-#     device_class: pressure

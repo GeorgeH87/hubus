@@ -1,3 +1,4 @@
+#include "hubusd_modules.h"
 #include "hubusd_run.h"
 
 #include <errno.h>
@@ -68,6 +69,23 @@ static int mq_publish(void *ctx, const char *topic, const char *payload, size_t 
     return rc == MOSQ_ERR_SUCCESS ? 0 : -1;
 }
 
+/* Without a connection there is nothing to do: hubusd subscribes again once it is back (hubusd_on_connect()). */
+static int mq_subscribe(void *ctx, const char *filter)
+{
+    mq_t *m = ctx;
+    int rc = mosquitto_subscribe(m->client, NULL, filter, 1);
+
+    return rc == MOSQ_ERR_SUCCESS || rc == MOSQ_ERR_NO_CONN ? 0 : -1;
+}
+
+static int mq_unsubscribe(void *ctx, const char *filter)
+{
+    mq_t *m = ctx;
+    int rc = mosquitto_unsubscribe(m->client, NULL, filter);
+
+    return rc == MOSQ_ERR_SUCCESS || rc == MOSQ_ERR_NO_CONN ? 0 : -1;
+}
+
 static void subscribe_one(void *ctx, const char *filter)
 {
     mq_t *m = ctx;
@@ -108,7 +126,7 @@ static void cb_message(struct mosquitto *client, void *obj, const struct mosquit
 
 /* ---- reload -------------------------------------------------------------------------------- */
 
-static void do_reload(hubusd_t *d, const char *path)
+static void do_reload(hubusd_t *d, hubus_module_set_t *modules, const char *path)
 {
     hubusd_config_t *nc = malloc(sizeof *nc);
     char err[300];
@@ -125,6 +143,9 @@ static void do_reload(hubusd_t *d, const char *path)
     for (i = 0; i < nc->n_warnings; i++) {
         fprintf(stderr, "<4>hubusd: %s\n", nc->warnings[i]);
     }
+    if (modules) {
+        (void)hubusd_reload_modules(d, modules, nc, hubusd_report_module, NULL);
+    }
     hubusd_request_reload(d, nc);
 }
 
@@ -133,6 +154,7 @@ static void do_reload(hubusd_t *d, const char *path)
 int hubusd_run(const hubusd_config_t *cfg, const hubus_master_hal_t *hal, const hubusd_run_opts_t *opts)
 {
     hubusd_t *d = malloc(sizeof *d);
+    hubus_module_set_t modules;
     mq_t mq;
     hubusd_mqtt_t iface;
     hubusd_clock_t clk = {NULL, mono_ms, wall_s};
@@ -154,7 +176,16 @@ int hubusd_run(const hubusd_config_t *cfg, const hubus_master_hal_t *hal, const 
     }
     iface.ctx = &mq;
     iface.publish = mq_publish;
+    iface.subscribe = mq_subscribe;
+    iface.unsubscribe = mq_unsubscribe;
     hubusd_init(d, cfg, hal, iface, clk);
+    hubus_module_set_init(&modules);
+    if (opts->modules) {
+        hubusd_set_modules(d, opts->modules, opts->n_modules);
+    } else {
+        (void)hubusd_load_modules(cfg, &modules, hubusd_report_module, NULL);
+        hubusd_set_modules(d, modules.module, modules.n);
+    }
     mq.d = d;
     hubusd_set_logger(d, log_to_stderr, (void *)opts);
 
@@ -203,7 +234,7 @@ int hubusd_run(const hubusd_config_t *cfg, const hubus_master_hal_t *hal, const 
 
         if (reload_flag) {
             reload_flag = 0;
-            do_reload(d, opts->config_path);
+            do_reload(d, opts->modules ? NULL : &modules, opts->config_path);
         }
         if (opts->poll_hook) {
             opts->poll_hook(opts->poll_ctx, d);
@@ -227,6 +258,7 @@ int hubusd_run(const hubusd_config_t *cfg, const hubus_master_hal_t *hal, const 
 done:
     mosquitto_destroy(mq.client);
     hubusd_destroy(d);
+    hubusd_unload_modules(&modules); /* after the daemon: it points into the plugins */
     free(d);
     mosquitto_lib_cleanup();
     return exit_code;

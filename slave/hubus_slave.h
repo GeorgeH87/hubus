@@ -24,8 +24,9 @@
  * Slave configuration (hubus_core_config_t):
  *
  *   mcid               1..63, unique on the bus
- *   info, info_len     application bytes of SLAVE_INFO, in flash (PROGMEM) on AVR, 0..27 bytes;
- *                      include a device-unique value (serial number)
+ *   hwid, hwid_len     hardware identifier in SLAVE_INFO (docs/spec/04-frames.md section 4.7), in flash (PROGMEM) on
+ *                      AVR, 1..30 bytes: one byte in the short form, at least four in the full form
+ *   serial, serial_len with HUBUS_ENABLE_SERIAL: serial number in RAM, sent after hwid and counted in its 30 bytes
  *   state, state_len   live state for REQUEST_STATE (RAM, read while transmitting, 0..31 bytes); NULL: no state.
  *                      A longer state_len is an invalid configuration.
  *                      The application keeps it up to date; no copy is made. Needs HUBUS_ENABLE_STATE.
@@ -35,8 +36,8 @@
  *   ctx                passed to the callbacks
  *   speed_class        0..15: edge response time this firmware guarantees, announced in SLAVE_INFO
  *                      (docs/spec/01-physical-layer.md section 1.5); 0 = not declared
- *   blind_class        0..15: how long the firmware may be blind after a command addressed to it, announced in
- *                      SLAVE_INFO (docs/spec/07-slave.md section 7.8); 0 = never blind
+ *   has_blind_time     1: the firmware may be blind after a command addressed to it, for the time its module states
+ *                      (docs/spec/07-slave.md section 7.8); it then keeps quiet until the next START or RESET
  */
 typedef hubus_core_config_t hubus_slave_config_t;
 
@@ -44,7 +45,7 @@ typedef hubus_core_config_t hubus_slave_config_t;
  * Configures the pins, starts the protocol engine, and enables the pin change
  * interrupts. Global interrupts stay as they are: the application calls sei()
  * once its own setup is done. Returns 1 on success, 0 for an invalid
- * configuration (MCID outside 1..63, info or state too long, speed or blind class above 15); the slave then
+ * configuration (MCID outside 1..63, no HWID, HWID or state too long, speed class above 15); the slave then
  * stays silent.
  */
 uint8_t hubus_slave_init(const hubus_slave_config_t *cfg);
@@ -78,8 +79,7 @@ uint8_t hubus_slave_is_pending(void);
  * hubus_slave_blind_begin() returns 1 with all interrupts disabled, or 0 with them enabled when the slave is busy on
  * the bus (try again). hubus_slave_blind_end() takes the current pin levels as the reference and ignores the bus until
  * the next START, STOP, or RESET, so the frames it missed cannot be misread. The section has to end within the blind
- * time announced with blind_class, counted from the STOP of the command; the master does not address the slave
- * before that.
+ * time its module states, counted from the STOP of the command; the master does not address the slave before that.
  */
 uint8_t hubus_slave_blind_begin(void);
 void hubus_slave_blind_end(void);
@@ -111,5 +111,36 @@ void hubus_slave_short_end(void);
 
 /* Pin change handler; called by the HAL vectors (and by host tests). */
 void hubus_slave_isr(void);
+
+/*
+ * Where the MCID comes from is up to the application (EEPROM, pins, a constant); the library only takes cfg.mcid.
+ * The recommended way is one image for all devices and one EEPROM byte per device, written when flashing
+ * (tools/flash-avr.sh): the last byte of the EEPROM, where the updater keeps the MCID as well.
+ *
+ *   cfg.mcid = hubus_slave_mcid_from_eeprom(5);  // the stored MCID, or 5 for an erased or invalid byte
+ *
+ * hubus_slave_mcid_or() is the range check alone, for MCIDs from elsewhere.
+ */
+static inline uint8_t hubus_slave_mcid_or(uint8_t mcid, uint8_t fallback)
+{
+    return (uint8_t)(mcid - HUBUS_MCID_MIN) <= HUBUS_MCID_MAX - HUBUS_MCID_MIN ? mcid : fallback;
+}
+
+#ifdef __AVR__
+#include <avr/eeprom.h>
+
+/* Offset of the last EEPROM byte, as the eeprom_*() functions and avrdude count it. On the tinyAVR 0/1/2-series E2END
+ * is its address in the data space, where the EEPROM is mapped; the functions add that start themselves. */
+#ifdef MAPPED_EEPROM_START
+#define HUBUS_MCID_EEPROM_ADDR (EEPROM_SIZE - 1u)
+#else
+#define HUBUS_MCID_EEPROM_ADDR E2END
+#endif
+
+static inline uint8_t hubus_slave_mcid_from_eeprom(uint8_t fallback)
+{
+    return hubus_slave_mcid_or(eeprom_read_byte((const uint8_t *)HUBUS_MCID_EEPROM_ADDR), fallback);
+}
+#endif
 
 #endif /* HUBUS_SLAVE_H */
